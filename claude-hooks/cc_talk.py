@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
 cc_talk.py — Event-driven bridge to converse with an interactive Claude Code
-session running inside tmux.
+session running inside tmux, OR a Claude Code background session (`claude --bg`)
+directly without tmux (macOS & Linux compatible).
 
 Architecture (Control/Data plane split + Hook-driven wakeup):
+- Target modes:
+  * `--name <name|id>`: Claude Code native background session (`claude agents --json`
+    + `claude logs` + PTY-wrapped `claude attach` for delivery, no tmux needed).
+  * `--target <session:win.pane>`: tmux pane (`tmux capture-pane` / `paste-buffer`).
 - Send: Pre-flight safety checks (busy / unsent draft / modal dialog), writes
-  rich prompts to /tmp/cc-bridge/msgs/<tag>.md and delivers a single-line
-  bracketed-paste pointer into tmux.
+  rich prompts to /tmp/cc-bridge/msgs/<tag>.md and delivers via bracketed paste.
 - Receive (Primary — Hooks): Listens on Unix datagram socket
   /tmp/cc-bridge/notify/<session_id>.sock + reads durable event log
   /tmp/cc-bridge/events/<session_id>.jsonl written by cc_bridge_hook.py:
@@ -23,15 +27,21 @@ Architecture (Control/Data plane split + Hook-driven wakeup):
 from __future__ import annotations
 
 import argparse
+import fcntl
 import glob
 import json
 import os
+import pty
 import re
 import select
+import shutil
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import uuid
 from dataclasses import dataclass
@@ -84,23 +94,44 @@ def tmux_pane_info(target: str) -> dict[str, str]:
     }
 
 
+def pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def pid_descendants(root_pid: int) -> set[int]:
     children: dict[int, list[int]] = {}
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        try:
-            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
-                stat = f.read()
-            rparen = stat.rfind(")")
-            if rparen == -1:
+    if Path("/proc").is_dir():
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
                 continue
-            fields = stat[rparen + 2 :].split()
-            ppid = int(fields[1])
-            children.setdefault(ppid, []).append(pid)
-        except OSError:
-            continue
+            pid = int(entry)
+            try:
+                with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+                    stat = f.read()
+                rparen = stat.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat[rparen + 2 :].split()
+                ppid = int(fields[1])
+                children.setdefault(ppid, []).append(pid)
+            except OSError:
+                continue
+    else:
+        res = run_cmd(["ps", "-eo", "pid=,ppid="], check=False)
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                children.setdefault(int(parts[1]), []).append(int(parts[0]))
 
     seen: set[int] = set()
     stack = [root_pid]
@@ -117,6 +148,54 @@ def encode_project_dir(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9-]", "-", cwd)
 
 
+def _find_transcript_path(cwd: str, session_id: str) -> Path:
+    proj_dir = CLAUDE_HOME / "projects" / encode_project_dir(cwd)
+    transcript = proj_dir / f"{session_id}.jsonl"
+    if transcript.exists():
+        return transcript
+    matches = list((CLAUDE_HOME / "projects").glob(f"*/{session_id}.jsonl"))
+    if matches:
+        return matches[0]
+    return transcript
+
+
+def _load_session_meta_by_pid(pid: int) -> tuple[dict[str, Any], Path | None]:
+    p = CLAUDE_HOME / "sessions" / f"{pid}.json"
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data, p
+        except Exception:
+            pass
+    return {}, None
+
+
+def list_claude_agents() -> list[dict[str, Any]]:
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        raise RuntimeError("`claude` CLI not found in PATH.")
+    res = run_cmd([claude_bin, "agents", "--json"], check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"`claude agents --json` failed (rc={res.returncode}): {res.stderr.strip()}")
+    try:
+        items = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Failed to parse `claude agents --json` output: {exc}") from exc
+    return [it for it in items if isinstance(it, dict) and pid_is_alive(int(it.get("pid") or 0))]
+
+
+def bg_logs_capture(job_id_or_name: str, lines: int = 40) -> str:
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        return ""
+    res = run_cmd([claude_bin, "logs", job_id_or_name], check=False)
+    if res.returncode != 0:
+        return ""
+    out_lines = res.stdout.splitlines()
+    return "\n".join(out_lines[-lines:])
+
+
 @dataclass
 class ClaudeSession:
     pid: int
@@ -126,7 +205,11 @@ class ClaudeSession:
     bg_status: str
     tmux_ref: str
     transcript_path: Path
-    meta_path: Path
+    meta_path: Path | None
+    backend: str = "tmux"  # "tmux" or "bg"
+    kind: str = "interactive"  # "background" or "interactive"
+    job_id: str = ""
+    agent_state: str = ""
 
     @property
     def event_log_path(self) -> Path:
@@ -136,8 +219,85 @@ class ClaudeSession:
     def notify_sock_path(self) -> Path:
         return NOTIFY_DIR / f"{safe_session_id(self.session_id)}.sock"
 
+    @property
+    def bg_ref(self) -> str:
+        return self.job_id or self.name
 
-def discover_session(target: str) -> ClaudeSession:
+
+def discover_bg_session(name_or_id: str | None) -> ClaudeSession:
+    agents = list_claude_agents()
+    if not agents:
+        raise RuntimeError("No active Claude Code sessions found via `claude agents --json`.")
+
+    matched: list[tuple[int, dict[str, Any]]] = []
+    cwd_now = os.getcwd()
+
+    if name_or_id:
+        needle = name_or_id.strip()
+        needle_l = needle.lower()
+        for a in agents:
+            name = str(a.get("name") or "")
+            jid = str(a.get("id") or "")
+            sid = str(a.get("sessionId") or "")
+            is_bg = a.get("kind") == "background"
+            score = 0
+            if name == needle or jid == needle or sid == needle:
+                score = 100
+            elif name.lower() == needle_l or jid.lower() == needle_l:
+                score = 90
+            elif needle_l and (needle_l in name.lower() or jid.lower().startswith(needle_l) or sid.lower().startswith(needle_l)):
+                score = 50
+            if score > 0:
+                matched.append((score + (10 if is_bg else 0), a))
+        if not matched:
+            avail = ", ".join(
+                f"{a.get('name') or a.get('id')} ({a.get('kind')}, id={a.get('id') or '-'})"
+                for a in agents
+            )
+            raise RuntimeError(f"No live Claude session matching {name_or_id!r}. Available: {avail}")
+    else:
+        bg_agents = [a for a in agents if a.get("kind") == "background"]
+        cwd_bg = [a for a in bg_agents if a.get("cwd") == cwd_now]
+        if len(cwd_bg) == 1:
+            matched.append((100, cwd_bg[0]))
+        elif len(bg_agents) == 1:
+            matched.append((80, bg_agents[0]))
+        else:
+            avail = ", ".join(
+                f"{a.get('name') or a.get('id')} ({a.get('kind')}, cwd={a.get('cwd')})"
+                for a in agents
+            )
+            raise RuntimeError(
+                f"Ambiguous or missing background session (pass `--name <name>`). Available: {avail}"
+            )
+
+    matched.sort(key=lambda x: (x[0], x[1].get("startedAt", 0)), reverse=True)
+    agent = matched[0][1]
+    pid = int(agent["pid"])
+    meta, meta_path = _load_session_meta_by_pid(pid)
+    session_id = str(agent.get("sessionId") or meta.get("sessionId") or "")
+    cwd = str(agent.get("cwd") or meta.get("cwd") or cwd_now)
+    transcript = _find_transcript_path(cwd, session_id)
+    if not transcript.exists():
+        raise RuntimeError(f"Transcript JSONL not found for session {session_id} (expected {transcript})")
+
+    return ClaudeSession(
+        pid=pid,
+        session_id=session_id,
+        cwd=cwd,
+        name=str(agent.get("name") or meta.get("name") or ""),
+        bg_status=str(agent.get("status") or meta.get("status") or "unknown"),
+        tmux_ref="",
+        transcript_path=transcript,
+        meta_path=meta_path,
+        backend="bg",
+        kind=str(agent.get("kind") or meta.get("kind") or "unknown"),
+        job_id=str(agent.get("id") or meta.get("jobId") or ""),
+        agent_state=str(agent.get("state") or ""),
+    )
+
+
+def discover_tmux_session(target: str) -> ClaudeSession:
     pane = tmux_pane_info(target)
     pane_pid = int(pane["pane_pid"])
     descendants = pid_descendants(pane_pid)
@@ -152,7 +312,7 @@ def discover_session(target: str) -> ClaudeSession:
         except Exception:
             continue
         pid = data.get("pid")
-        if not isinstance(pid, int) or not Path(f"/proc/{pid}").exists():
+        if not isinstance(pid, int) or not pid_is_alive(pid):
             continue
         score = 0
         if data.get("tmux") == expected_tmux:
@@ -173,13 +333,9 @@ def discover_session(target: str) -> ClaudeSession:
 
     session_id = meta["sessionId"]
     cwd = meta["cwd"]
-    proj_dir = CLAUDE_HOME / "projects" / encode_project_dir(cwd)
-    transcript = proj_dir / f"{session_id}.jsonl"
+    transcript = _find_transcript_path(cwd, session_id)
     if not transcript.exists():
-        matches = list((CLAUDE_HOME / "projects").glob(f"*/{session_id}.jsonl"))
-        if not matches:
-            raise RuntimeError(f"Transcript JSONL not found for session {session_id}")
-        transcript = matches[0]
+        raise RuntimeError(f"Transcript JSONL not found for session {session_id}")
 
     return ClaudeSession(
         pid=meta["pid"],
@@ -190,7 +346,25 @@ def discover_session(target: str) -> ClaudeSession:
         tmux_ref=meta.get("tmux", expected_tmux),
         transcript_path=transcript,
         meta_path=meta_path,
+        backend="tmux",
+        kind=str(meta.get("kind") or "interactive"),
     )
+
+
+def discover_session(args: argparse.Namespace) -> ClaudeSession:
+    name = getattr(args, "name", None) or os.environ.get("CC_TALK_NAME")
+    target = getattr(args, "target", None) or os.environ.get("CC_TALK_TARGET")
+    if name:
+        return discover_bg_session(name)
+    if target:
+        return discover_tmux_session(target)
+    # Auto-detect: prefer background session when tmux is unavailable
+    if not shutil.which("tmux"):
+        return discover_bg_session(None)
+    try:
+        return discover_tmux_session("main:0.0")
+    except Exception:
+        return discover_bg_session(None)
 
 
 ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -364,9 +538,64 @@ def read_last_hook_event(event_log: Path) -> dict[str, Any] | None:
     return None
 
 
+def inspect_ui_state(sess: ClaudeSession) -> dict[str, Any]:
+    if sess.backend == "tmux":
+        return parse_pane_ui(tmux_capture(sess.tmux_ref, lines=35, ansi=True))
+
+    # Background / non-tmux mode: inspect `claude agents --json` + recent `claude logs` tail
+    tail_lines: list[str] = []
+    needs_input_hit: str | None = None
+    spinner_active = sess.bg_status == "busy" or sess.agent_state == "working"
+    if sess.kind == "background" and sess.bg_ref:
+        raw_logs = bg_logs_capture(sess.bg_ref, lines=25)
+        if raw_logs:
+            cleaned = [strip_ansi(ln).rstrip() for ln in raw_logs.splitlines() if strip_ansi(ln).strip()]
+            tail_lines = cleaned[-12:]
+            # Check only very recent non-empty lines when not idle/done to avoid matching old answered prompts
+            if sess.bg_status != "idle" or sess.agent_state not in ("", "idle", "done", "completed"):
+                tail_window = "\n".join(tail_lines[-8:])
+                for pat in (
+                    r"Do you want to proceed\?",
+                    r"Allow once",
+                    r"Yes, allow",
+                    r"Enter to select",
+                    r"Waiting for.*approval",
+                ):
+                    if re.search(pat, tail_window, re.IGNORECASE):
+                        needs_input_hit = pat
+                        break
+    return {
+        "prompt_found": True,
+        "draft_text": "",
+        "ghost_suggestion": "",
+        "needs_input_pattern": needs_input_hit,
+        "spinner_active": spinner_active,
+        "tail_lines": tail_lines,
+    }
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    agents = list_claude_agents()
+    if getattr(args, "json", False):
+        print(json.dumps(agents, ensure_ascii=False, indent=2))
+        return 0
+    if not agents:
+        print("No active Claude Code sessions found.")
+        return 0
+    for a in agents:
+        kind = a.get("kind", "?")
+        connectable = "yes (--name)" if kind == "background" else "read-only (interactive; use `claude --bg --resume` to send)"
+        jid = a.get("id") or "-"
+        name = a.get("name") or jid
+        status = a.get("state") or a.get("status") or "?"
+        print(f"- {name}  [kind={kind} | id={jid} | pid={a.get('pid')} | status={status} | send={connectable}]")
+        print(f"    cwd={a.get('cwd')}  sessionId={a.get('sessionId')}")
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
-    sess = discover_session(args.target)
-    pane = parse_pane_ui(tmux_capture(args.target, lines=35, ansi=True))
+    sess = discover_session(args)
+    pane = inspect_ui_state(sess)
     tr = inspect_transcript_state(sess.transcript_path)
 
     if pane["needs_input_pattern"]:
@@ -379,8 +608,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         state = "idle"
 
     out = {
-        "target": args.target,
+        "backend": sess.backend,
+        "kind": sess.kind,
+        "target": sess.tmux_ref if sess.backend == "tmux" else sess.bg_ref,
+        "job_id": sess.job_id or None,
         "state": state,
+        "agent_state": sess.agent_state or None,
         "pid": sess.pid,
         "session_id": sess.session_id,
         "name": sess.name,
@@ -402,7 +635,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_events(args: argparse.Namespace) -> int:
-    sess = discover_session(args.target)
+    sess = discover_session(args)
     if not sess.event_log_path.exists():
         print("[]")
         return 0
@@ -419,7 +652,7 @@ def cmd_events(args: argparse.Namespace) -> int:
 
 
 def cmd_tail(args: argparse.Namespace) -> int:
-    sess = discover_session(args.target)
+    sess = discover_session(args)
     turns: list[dict[str, Any]] = []
     with open(sess.transcript_path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -497,6 +730,170 @@ def tmux_clear_draft(target: str) -> None:
         time.sleep(0.05)
         run_cmd(["tmux", "send-keys", "-t", target, "C-u"])
         time.sleep(0.08)
+
+
+def _check_tag_acked(
+    sess: ClaudeSession,
+    tag: str,
+    ev_offset: int,
+    tr_offset: int,
+) -> tuple[bool, str | None]:
+    ev_objs, _, _ = read_incremental_jsonl(sess.event_log_path, ev_offset, "")
+    for rec in ev_objs:
+        if rec.get("event") == "UserPromptSubmit":
+            prompt_text = str((rec.get("payload") or {}).get("prompt") or "")
+            if f"[{tag}]" in prompt_text:
+                return True, "hook"
+    tr_objs, _, _ = read_incremental_jsonl(sess.transcript_path, tr_offset, "")
+    for d in tr_objs:
+        if d.get("isSidechain"):
+            continue
+        if is_real_user_prompt(d) and f"[{tag}]" in extract_text_from_message(d.get("message")):
+            return True, "transcript_fallback"
+    return False, None
+
+
+def bg_pty_paste_and_submit(
+    sess: ClaudeSession,
+    text: str,
+    *,
+    tag: str,
+    ev_start_offset: int,
+    tr_start_offset: int,
+    clear_draft: bool = False,
+) -> tuple[bool, str | None]:
+    """Attach briefly to a Claude background session via PTY, bracketed-paste text + Enter,
+    verify ACK in hook/transcript, then cleanly detach with Ctrl+Z (leaving bg session running)."""
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        raise RuntimeError("`claude` CLI not found in PATH.")
+
+    master_fd, slave_fd = pty.openpty()
+    # Give Claude's TUI a comfortable virtual terminal size
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    env = dict(os.environ)
+    env["TERM"] = "xterm-256color"
+
+    proc = subprocess.Popen(
+        [claude_bin, "attach", sess.bg_ref],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+        start_new_session=True,
+        env=env,
+    )
+    os.close(slave_fd)
+    master_closed = False
+
+    captured = bytearray()
+
+    def _drain(max_wait: float, quiet_gap: float | None = None) -> None:
+        t_start = time.monotonic()
+        last_rx = t_start
+        saw_any = False
+        while True:
+            now = time.monotonic()
+            rem = max_wait - (now - t_start)
+            if rem <= 0:
+                break
+            if quiet_gap is not None and saw_any and (now - last_rx) >= quiet_gap:
+                break
+            r, _, _ = select.select([master_fd], [], [], min(0.08, rem))
+            if r:
+                try:
+                    chunk = os.read(master_fd, 8192)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                saw_any = True
+                last_rx = time.monotonic()
+                captured.extend(chunk)
+                # Respond to terminal cursor-position probe (DSR) if TUI asks
+                if b"\x1b[6n" in chunk:
+                    try:
+                        os.write(master_fd, b"\x1b[1;1R")
+                    except OSError:
+                        pass
+
+    def _write_all(data: bytes) -> None:
+        mv = memoryview(data)
+        pos = 0
+        while pos < len(mv):
+            end = min(pos + 2048, len(mv))
+            written = os.write(master_fd, mv[pos:end])
+            pos += written
+            _drain(0.04)
+
+    acked = False
+    ack_via: str | None = None
+    try:
+        # 1. Wait for `claude attach` to render the initial TUI frame
+        _drain(max_wait=3.0, quiet_gap=0.45)
+        if proc.poll() is not None:
+            snippet = strip_ansi(captured.decode("utf-8", errors="replace")).strip()
+            raise RuntimeError(
+                f"`claude attach {sess.bg_ref}` exited early (rc={proc.returncode}): {snippet[:400]}"
+            )
+
+        # 2. Optionally clear any draft text in input box
+        if clear_draft:
+            for _ in range(2):
+                _write_all(b"\x05\x15")  # Ctrl+E, Ctrl+U
+                _drain(0.08)
+
+        # 3. Bracketed paste the payload
+        payload = b"\x1b[200~" + text.encode("utf-8") + b"\x1b[201~"
+        _write_all(payload)
+        settle = 0.65 if ("\n" in text or len(text) > 300) else 0.35
+        _drain(max_wait=settle)
+
+        # 4. Submit with Enter (CR)
+        _write_all(b"\r")
+
+        # 5. Wait briefly while attached for ACK, retrying Enter once if needed
+        t_submit = time.monotonic()
+        retried_enter = False
+        while time.monotonic() - t_submit < 7.0:
+            _drain(max_wait=0.25)
+            acked, ack_via = _check_tag_acked(sess, tag, ev_start_offset, tr_start_offset)
+            if acked:
+                break
+            if not retried_enter and (time.monotonic() - t_submit) > 2.5:
+                _write_all(b"\r")
+                retried_enter = True
+    finally:
+        # 6. Cleanly detach the attach client (Ctrl+Z drops back to shell; bg session keeps running)
+        if proc.poll() is None:
+            try:
+                os.write(master_fd, b"\x1a")  # Ctrl+Z
+            except OSError:
+                pass
+            t_det = time.monotonic()
+            while proc.poll() is None and (time.monotonic() - t_det) < 1.5:
+                _drain(max_wait=0.1)
+        if not master_closed:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            master_closed = True
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                # Only terminates the thin `claude attach` client, NOT the background Claude process
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    return acked, ack_via
 
 
 def read_incremental_jsonl(path: Path, offset: int, partial: str) -> tuple[list[dict[str, Any]], int, str]:
@@ -868,8 +1265,22 @@ def cmd_send(args: argparse.Namespace) -> int:
         print("Error: empty message.", file=sys.stderr)
         return 1
 
-    sess = discover_session(args.target)
-    pane = parse_pane_ui(tmux_capture(args.target, lines=35, ansi=True))
+    sess = discover_session(args)
+    if sess.backend == "bg" and sess.kind != "background":
+        print(json.dumps({
+            "error": "not_background_session",
+            "name": sess.name,
+            "kind": sess.kind,
+            "session_id": sess.session_id,
+            "detail": (
+                f"Session {sess.name!r} is an interactive (non-background) session without tmux. "
+                f"Exit it and resume in background mode with: "
+                f"claude --bg --resume {sess.session_id} --name {sess.name or 'session'}"
+            ),
+        }, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 6
+
+    pane = inspect_ui_state(sess)
     tr = inspect_transcript_state(sess.transcript_path)
 
     if pane["needs_input_pattern"] and not args.force:
@@ -887,7 +1298,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         }, ensure_ascii=False, indent=2), file=sys.stderr)
         return 2
 
-    if pane["draft_text"]:
+    if sess.backend == "tmux" and pane["draft_text"]:
         if not args.clear_draft:
             print(json.dumps({
                 "error": "has_draft",
@@ -895,8 +1306,8 @@ def cmd_send(args: argparse.Namespace) -> int:
                 "detail": "Input box has unsent draft text. Re-run with --clear-draft to discard it.",
             }, ensure_ascii=False, indent=2), file=sys.stderr)
             return 3
-        tmux_clear_draft(args.target)
-        pane_after = parse_pane_ui(tmux_capture(args.target, lines=20, ansi=True))
+        tmux_clear_draft(sess.tmux_ref)
+        pane_after = parse_pane_ui(tmux_capture(sess.tmux_ref, lines=20, ansi=True))
         if pane_after["draft_text"]:
             print(json.dumps({
                 "error": "clear_draft_failed",
@@ -931,11 +1342,28 @@ def cmd_send(args: argparse.Namespace) -> int:
         notify_sock = bind_notify_socket(sess.notify_sock_path)
 
     try:
-        tmux_paste_and_submit(args.target, wire_text)
+        initial_acked = False
+        initial_ack_via: str | None = None
+        if sess.backend == "tmux":
+            tmux_paste_and_submit(sess.tmux_ref, wire_text)
+        else:
+            initial_acked, initial_ack_via = bg_pty_paste_and_submit(
+                sess,
+                wire_text,
+                tag=tag,
+                ev_start_offset=ev_start_offset,
+                tr_start_offset=tr_start_offset,
+                clear_draft=args.clear_draft,
+            )
+
         if not args.wait:
             print(json.dumps({
                 "status": "sent",
+                "backend": sess.backend,
+                "target": sess.tmux_ref if sess.backend == "tmux" else sess.bg_ref,
                 "tag": tag,
+                "acked": initial_acked if sess.backend == "bg" else None,
+                "ack_via": initial_ack_via,
                 "msg_file": str(msg_file_path) if msg_file_path else None,
                 "transcript_offset": tr_start_offset,
                 "event_offset": ev_start_offset,
@@ -946,7 +1374,6 @@ def cmd_send(args: argparse.Namespace) -> int:
 
         assert notify_sock is not None
         return wait_for_reply(
-            target=args.target,
             sess=sess,
             notify_sock=notify_sock,
             tr_start_offset=tr_start_offset,
@@ -956,6 +1383,8 @@ def cmd_send(args: argparse.Namespace) -> int:
             timeout=args.timeout,
             raw_json=args.raw_json,
             full_reply=args.full,
+            initial_acked=initial_acked,
+            initial_ack_via=initial_ack_via,
         )
     finally:
         if notify_sock is not None:
@@ -968,7 +1397,6 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 def wait_for_reply(
     *,
-    target: str,
     sess: ClaudeSession,
     notify_sock: socket.socket,
     tr_start_offset: int,
@@ -978,10 +1406,12 @@ def wait_for_reply(
     timeout: int,
     raw_json: bool,
     full_reply: bool = False,
+    initial_acked: bool = False,
+    initial_ack_via: str | None = None,
 ) -> int:
     t0 = time.monotonic()
-    acked = False
-    ack_via: str | None = None
+    acked = initial_acked
+    ack_via: str | None = initial_ack_via
     retried_enter = False
 
     ev_offset = ev_start_offset
@@ -1162,13 +1592,16 @@ def wait_for_reply(
         # 3. Retry Enter once if paste landed in input box without submitting
         elapsed = time.monotonic() - t0
         if not acked and elapsed > 3.0 and not retried_enter:
-            pane = parse_pane_ui(tmux_capture(target, lines=20, ansi=True))
-            draft = pane["draft_text"]
-            if draft and (tag in draft or "Pasted text" in draft or len(draft) > 0):
-                run_cmd(["tmux", "send-keys", "-t", target, "Enter"])
+            if sess.backend == "tmux":
+                pane = parse_pane_ui(tmux_capture(sess.tmux_ref, lines=20, ansi=True))
+                draft = pane["draft_text"]
+                if draft and (tag in draft or "Pasted text" in draft or len(draft) > 0):
+                    run_cmd(["tmux", "send-keys", "-t", sess.tmux_ref, "Enter"])
+                    retried_enter = True
+            else:
                 retried_enter = True
         elif not acked and elapsed > 18.0:
-            pane = parse_pane_ui(tmux_capture(target, lines=20, ansi=True))
+            pane = inspect_ui_state(sess)
             print(json.dumps({
                 "status": "ack_timeout",
                 "tag": tag,
@@ -1180,11 +1613,11 @@ def wait_for_reply(
         # 4. Fallback UI prompt check (only needed if hooks aren't active)
         if acked and ack_via != "hook" and (now - last_ui_check) > 6.0:
             last_ui_check = now
-            pane = parse_pane_ui(tmux_capture(target, lines=25, ansi=True))
+            pane = inspect_ui_state(sess)
             if pane["needs_input_pattern"]:
                 result = {
                     "status": "needs_input",
-                    "via": "pane_fallback",
+                    "via": "pane_fallback" if sess.backend == "tmux" else "logs_fallback",
                     "tag": tag,
                     "pattern": pane["needs_input_pattern"],
                     "elapsed_sec": round(time.monotonic() - t0, 1),
@@ -1198,7 +1631,7 @@ def wait_for_reply(
 
 def cmd_wait(args: argparse.Namespace) -> int:
     """Wait passively for the next Stop (or needs_input) event without sending a prompt."""
-    sess = discover_session(args.target)
+    sess = discover_session(args)
     ev_start_offset = sess.event_log_path.stat().st_size if sess.event_log_path.exists() else 0
     tr_start_offset = sess.transcript_path.stat().st_size
     notify_sock = bind_notify_socket(sess.notify_sock_path)
@@ -1418,28 +1851,52 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_target_args(p: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    d = argparse.SUPPRESS if suppress_defaults else None
+    p.add_argument(
+        "--name",
+        default=d,
+        help="Claude background session name or short id (no tmux needed; e.g. --name overcooked)",
+    )
+    p.add_argument(
+        "--target",
+        default=d,
+        help="tmux target pane (e.g. main:0.0). If omitted and tmux is unavailable, auto-selects background session.",
+    )
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Event-driven bridge to Claude Code in tmux.")
-    parser.add_argument("--target", default="main:0.0", help="tmux target pane (default: main:0.0)")
+    parser = argparse.ArgumentParser(
+        description="Event-driven bridge to Claude Code (background session via --name without tmux, or tmux via --target)."
+    )
+    _add_target_args(parser, suppress_defaults=False)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_status = sub.add_parser("status", help="Inspect Claude session, hooks & tmux pane state")
+    p_list = sub.add_parser("list", aliases=["ls"], help="List active Claude Code sessions")
+    p_list.add_argument("--json", action="store_true")
+    p_list.set_defaults(func=cmd_list)
+
+    p_status = sub.add_parser("status", help="Inspect Claude session, hooks & UI state")
+    _add_target_args(p_status, suppress_defaults=True)
     p_status.set_defaults(func=cmd_status)
 
     p_events = sub.add_parser("events", help="Print recent hook events recorded for this session")
+    _add_target_args(p_events, suppress_defaults=True)
     p_events.add_argument("-n", "--num", type=int, default=10)
     p_events.set_defaults(func=cmd_events)
 
     p_tail = sub.add_parser("tail", help="Read recent conversation turns from transcript JSONL")
+    _add_target_args(p_tail, suppress_defaults=True)
     p_tail.add_argument("-n", "--num", type=int, default=6)
     p_tail.add_argument("--max-chars", type=int, default=0)
     p_tail.add_argument("--json", action="store_true")
     p_tail.set_defaults(func=cmd_tail)
 
     p_send = sub.add_parser("send", help="Send a message to Claude Code and optionally wait for reply")
+    _add_target_args(p_send, suppress_defaults=True)
     p_send.add_argument("--msg", help="Message text (otherwise --msg-file or stdin)")
     p_send.add_argument("--msg-file", help="Path to markdown/text file containing the message")
-    p_send.add_argument("--direct", action="store_true", help="(Default) Paste full message body directly into tmux via bracketed paste")
+    p_send.add_argument("--direct", action="store_true", help="(Default) Paste full message body directly via bracketed paste")
     p_send.add_argument("--pointer", action="store_true", help="Send a 1-line file pointer instead of pasting full body (auto-used above 20k chars)")
     p_send.add_argument("--clear-draft", action="store_true", help="Clear existing unsent draft in Claude's input box")
     p_send.add_argument("--force", action="store_true", help="Send even if pre-flight flags busy/needs_input")
@@ -1451,6 +1908,7 @@ def main() -> int:
     p_send.set_defaults(func=cmd_send)
 
     p_wait = sub.add_parser("wait", help="Wait passively for the next Stop/needs_input event (e.g. after async subagent)")
+    _add_target_args(p_wait, suppress_defaults=True)
     p_wait.add_argument("--timeout", type=int, default=1800, help="Max wait seconds (default: 1800)")
     p_wait.add_argument("--raw-json", action="store_true", help="Emit JSON output")
     p_wait.add_argument("--full", action="store_true", help="Print all intermediate assistant blocks instead of final reply only")
