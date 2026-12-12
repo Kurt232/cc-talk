@@ -1,6 +1,9 @@
 # `cc-talk` Bridge & Antigravity Efficiency Plugin
 
-一套完整的 **Antigravity (AGY) ↔ tmux 中交互式 Claude Code** 事件驱动协作桥接 + AGY 省轮次常驻规则插件。可直接复制到任意新机器复用。
+一套完整的 **Antigravity (AGY) ↔ 交互式 / 后台 Claude Code** 事件驱动协作桥接 + AGY 省轮次常驻规则插件。支持两种连接模式（macOS & Linux 通用）：
+
+- **无 `tmux` 后台模式（`--name`，推荐本机 Mac / 无需 tmux 场景）**：直接对接 Claude Code 原生后台会话（`claude --bg`），通过 `claude agents --json` 发现会话、`pty` 包装 `claude attach` 注入消息后 `Ctrl+Z` 断开，其余事件唤醒与归档链路与 `tmux` 版完全一致。
+- **`tmux` 模式（`--target`）**：对接运行在 `tmux` pane 里的交互式 Claude Code 会话（保留完整兼容，已修复 macOS 无 `/proc` 兼容问题）。
 
 ## 目录结构
 
@@ -67,11 +70,50 @@ agy plugin list
 
 ## 二、常用命令与工作流
 
-默认目标 tmux pane 为 `main:0.0`（可用 `--target <session:win.pane>` 指定）：
+### 模式 A：无 `tmux` 后台会话模式（`--name`）
+
+先用 Claude Code 原生后台模式启动（或将已有会话转入后台）：
+
+```bash
+# 新开后台会话
+claude --bg --name overcooked
+
+# 或将已有会话恢复到后台
+claude --bg --resume <session_id> --name overcooked
+
+# 人类随时围观或直接打字介入（按 Ctrl+Z 退回 shell，后台会话继续跑）
+claude attach overcooked
+```
+
+然后直接用 `cc-talk` 协作（当本机无 `tmux` 且当前目录只有唯一后台会话时，甚至可省略 `--name`）：
+
+```bash
+# 0. 查看本机所有活跃 Claude 会话（含哪些支持 --name 直连）
+cc-talk list
+
+# 1. 单条命令直接发送并等待 Claude 完成（PTY attach 注入 + hook 瞬时唤醒）
+cc-talk send --name overcooked --wait <<'EOF'
+请核查 xxx 并给出修改方案。
+EOF
+
+# 2. 按需查看某轮归档中指定工具步骤的完整细节
+cc-talk inspect <tag> [step_index]
+
+# 3. 异常排障 / 接续等待 / 查看最近对话
+cc-talk status --name overcooked
+cc-talk tail --name overcooked -n 4
+cc-talk wait --name overcooked --timeout 1800
+```
+
+> 也支持通过环境变量 `CC_TALK_NAME=overcooked` 指定默认后台会话。
+
+### 模式 B：`tmux` 模式（`--target`）
+
+默认目标 tmux pane 为 `main:0.0`（可用 `--target <session:win.pane>` 或环境变量 `CC_TALK_TARGET` 指定）：
 
 ```bash
 # 1. 单条命令直接发送并等待 Claude 完成（默认直贴 Markdown 正文、自动归档 /tmp/cc-bridge/msgs/、hook 驱动唤醒）
-cc-talk send --wait <<'EOF'
+cc-talk send --target main:0.0 --wait <<'EOF'
 请核查 xxx 并给出修改方案。
 EOF
 
@@ -79,8 +121,8 @@ EOF
 cc-talk inspect <tag> [step_index]
 
 # 3. 仅在异常恢复 / 超时排障时手动查状态或接续等待
-cc-talk status
-cc-talk wait --timeout 1800
+cc-talk status --target main:0.0
+cc-talk wait --target main:0.0 --timeout 1800
 ```
 
 ### 桥接运行目录（临时态，自动创建，权限 `0700`）
