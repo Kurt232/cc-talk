@@ -91,7 +91,7 @@ claude attach overcooked
 # 0. 查看本机所有活跃 Claude 会话（含哪些支持 --name 直连）
 cc-talk list
 
-# 1. 单条命令直接发送并等待 Claude 完成（PTY attach 注入 + hook 瞬时唤醒）
+# 1. 单条命令直接发送并等待 Claude 完成（默认 --direct 直发正文到对话界面方便人类实时阅读，同时自动备份到 /tmp/cc-bridge/msgs/<tag>.md）
 cc-talk send --name overcooked --wait <<'EOF'
 请核查 xxx 并给出修改方案。
 EOF
@@ -106,6 +106,8 @@ cc-talk wait --name overcooked --timeout 1800
 ```
 
 > 也支持通过环境变量 `CC_TALK_NAME=overcooked` 指定默认后台会话。
+>
+> **正文直发原则（重要）**：`cc-talk send` 默认使用 `--direct` 把完整 Markdown 正文直接作为消息发进 Claude Code（这样人类在 `claude attach` / tmux 界面里可以直接看到发给 Claude 的完整内容），同时仍会自动在 `/tmp/cc-bridge/msgs/<tag>.md` 留一份原文备份。**不要主动传 `--pointer`（或自己写中间文件让 Claude 去读）**；仅在极端超长消息（>20,000 字符）时才会自动降级为指针。
 
 ### 模式 B：`tmux` 模式（`--target`）
 
@@ -136,6 +138,6 @@ cc-talk wait --target main:0.0 --timeout 1800
 ## 三、插件内置的 4 条省轮次规则（`rules/AGENTS.md`）
 
 1. **禁止给 `cc-talk send --wait` / `wait` 设中途提醒（如 600s `NotificationTimeoutSeconds`）**：由 hook 在 `Stop` / `PermissionRequest` / `Notification` 时精准唤醒，消灭无意义的中途醒来轮询。
-2. **单条 heredoc 发送**：用 `cc-talk send --wait <<'EOF' ... EOF` 一步发完，不再先 `write_file` 写临时文件再 `--msg-file`（每发一次指令省一整轮 LLM 往返）。
+2. **单条 heredoc 直发正文（禁用中间文件 / `--pointer` 传话）**：用 `cc-talk send --wait <<'EOF' ... EOF` 默认直发正文，既不再先 `write_file` 写临时文件再 `--msg-file`，也不主动传 `--pointer` 隐藏正文；人类可直接在 Claude 对话界面看到完整消息，同时 `/tmp/cc-bridge/msgs/<tag>.md` 自动留存备份。
 3. **禁止单独一轮只调 `update_steps`**：只与其他实质工具调用并行，否则跳过。
 4. **非异常不手动跑 `cc-talk status` / `tmux capture-pane`**：`cc-talk send` 自带发前安全预检（防打断运行中任务、防覆盖草稿、防撞弹窗），hook 正常时无需手工抓屏。
