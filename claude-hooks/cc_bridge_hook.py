@@ -3,8 +3,9 @@
 Passive Claude Code lifecycle hook for cc_talk bridge.
 
 Reads hook JSON payload from stdin, appends a normalized event record to
-/tmp/cc-bridge/events/<session_id>.jsonl, and sends a non-blocking Unix
-datagram wakeup to /tmp/cc-bridge/notify/<session_id>.sock if a waiter exists.
+/tmp/cc-bridge/events/<session_id>.jsonl, and broadcasts a non-blocking Unix
+datagram wakeup to /tmp/cc-bridge/notify/<session_id>.sock and any
+/tmp/cc-bridge/notify/<session_id>.*.sock multi-waiter sockets.
 
 Always exits 0 so it never blocks or interferes with Claude Code.
 """
@@ -60,14 +61,25 @@ def main() -> int:
         finally:
             os.close(fd)
 
-        sock_path = NOTIFY_DIR / f"{safe_sid}.sock"
-        if sock_path.exists():
+        # Broadcast to both legacy <sid>.sock and multi-waiter <sid>.*.sock
+        sock_paths = []
+        legacy_sock = NOTIFY_DIR / f"{safe_sid}.sock"
+        if legacy_sock.exists():
+            sock_paths.append(legacy_sock)
+        if NOTIFY_DIR.exists():
+            for sp in NOTIFY_DIR.glob(f"{safe_sid}.*.sock"):
+                if sp not in sock_paths:
+                    sock_paths.append(sp)
+        if sock_paths:
+            msg_bytes = event_name.encode("utf-8", errors="ignore")[:256]
             s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             try:
                 s.setblocking(False)
-                s.sendto(event_name.encode("utf-8", errors="ignore")[:256], str(sock_path))
-            except OSError:
-                pass
+                for sp in sock_paths:
+                    try:
+                        s.sendto(msg_bytes, str(sp))
+                    except OSError:
+                        pass
             finally:
                 s.close()
     except Exception:

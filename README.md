@@ -96,13 +96,22 @@ cc-talk send --name overcooked --wait <<'EOF'
 请核查 xxx 并给出修改方案。
 EOF
 
-# 2. 按需查看某轮归档中指定工具步骤的完整细节
+# 2. 多会话并行：异步发给多个后台会话，再用单条 wait 同时监控（任意完成即唤醒，接近同时完成自动排队合并，未读事件由游标持久保存不丢失）
+cc-talk send --name worker-a <<'EOF'
+任务 A ...
+EOF
+cc-talk send --name worker-b <<'EOF'
+任务 B ...
+EOF
+cc-talk wait --name worker-a,worker-b --timeout 1800 --drain-ms 500
+
+# 3. 按需查看某轮归档中指定工具步骤的完整细节
 cc-talk inspect <tag> [step_index]
 
-# 3. 异常排障 / 接续等待 / 查看最近对话
+# 4. 异常排障 / 接续等待 / 查看最近对话（加 --fresh 可忽略历史未读游标）
 cc-talk status --name overcooked
 cc-talk tail --name overcooked -n 4
-cc-talk wait --name overcooked --timeout 1800
+cc-talk wait --name overcooked --timeout 1800 --fresh
 ```
 
 > 也支持通过环境变量 `CC_TALK_NAME=overcooked` 指定默认后台会话。
@@ -119,18 +128,28 @@ cc-talk send --target main:0.0 --wait <<'EOF'
 请核查 xxx 并给出修改方案。
 EOF
 
-# 2. 按需查看某轮归档中指定工具步骤的完整细节（默认回复只返最终结论 + 每步 TOC，省 ~66% token）
+# 2. 多会话并行：异步发送给多个 tmux pane，再用单条 wait 同时监控（任意完成即唤醒 + 近同时完成自动排队）
+cc-talk send --target s1:0.0 <<'EOF'
+任务 A ...
+EOF
+cc-talk send --target s2:0.0 <<'EOF'
+任务 B ...
+EOF
+cc-talk wait --target s1:0.0,s2:0.0 --timeout 1800 --drain-ms 500
+
+# 3. 按需查看某轮归档中指定工具步骤的完整细节（默认回复只返最终结论 + 每步 TOC，省 ~66% token）
 cc-talk inspect <tag> [step_index]
 
-# 3. 仅在异常恢复 / 超时排障时手动查状态或接续等待
+# 4. 仅在异常恢复 / 超时排障时手动查状态或接续等待（加 --fresh 可忽略历史未读游标）
 cc-talk status --target main:0.0
-cc-talk wait --target main:0.0 --timeout 1800
+cc-talk wait --target main:0.0 --timeout 1800 --fresh
 ```
 
 ### 桥接运行目录（临时态，自动创建，权限 `0700`）
 - `/tmp/cc-bridge/msgs/<tag>.md`：每次发送消息的原文备份
 - `/tmp/cc-bridge/events/<session_id>.jsonl`：Claude hook 写入的持久化事件流
-- `/tmp/cc-bridge/notify/<session_id>.sock`：瞬时唤醒用的 Unix datagram socket
+- `/tmp/cc-bridge/notify/<session_id>.<pid>.sock`：每进程独立的瞬时唤醒 Unix datagram socket（`cc_bridge_hook.py` 广播至同会话所有活跃 waiter，并兼容旧 `<session_id>.sock`）
+- `/tmp/cc-bridge/wait_cursors.json`：按会话持久化的事件/transcript 游标（`flock` 原子更新，防止多会话间隙完成丢事件）
 - `/tmp/cc-bridge/turns/<tag>.{md,json}`：每轮完整工具调用轨迹归档（供 `cc-talk inspect` 按需展开）
 
 ---

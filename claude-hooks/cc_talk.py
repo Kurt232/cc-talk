@@ -11,9 +11,11 @@ Architecture (Control/Data plane split + Hook-driven wakeup):
   * `--target <session:win.pane>`: tmux pane (`tmux capture-pane` / `paste-buffer`).
 - Send: Pre-flight safety checks (busy / unsent draft / modal dialog), writes
   rich prompts to /tmp/cc-bridge/msgs/<tag>.md and delivers via bracketed paste.
-- Receive (Primary — Hooks): Listens on Unix datagram socket
-  /tmp/cc-bridge/notify/<session_id>.sock + reads durable event log
-  /tmp/cc-bridge/events/<session_id>.jsonl written by cc_bridge_hook.py:
+- Receive (Primary — Hooks): Listens on per-PID Unix datagram socket
+  /tmp/cc-bridge/notify/<session_id>.<pid>.sock + reads durable event log
+  /tmp/cc-bridge/events/<session_id>.jsonl written by cc_bridge_hook.py, with
+  atomic per-session cursors (/tmp/cc-bridge/wait_cursors.json) supporting
+  multi-session `cc-talk wait` queuing (`--target a,b` or `--name a,b`):
     * UserPromptSubmit  -> instant ACK
     * PermissionRequest -> instant needs_input alert (with tool info)
     * Notification      -> instant permission_prompt / elicitation_dialog alert
@@ -55,6 +57,65 @@ MSGS_DIR = BRIDGE_ROOT / "msgs"
 EVENTS_DIR = BRIDGE_ROOT / "events"
 NOTIFY_DIR = BRIDGE_ROOT / "notify"
 TURNS_DIR = BRIDGE_ROOT / "turns"
+CURSORS_FILE = BRIDGE_ROOT / "wait_cursors.json"
+CURSORS_LOCK = BRIDGE_ROOT / ".wait_cursors.lock"
+
+
+def _load_wait_cursors() -> dict[str, dict[str, Any]]:
+    if not CURSORS_FILE.exists():
+        return {}
+    try:
+        data = json.loads(CURSORS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def update_wait_cursors(updates: dict[str, dict[str, Any]], *, only_if_missing: bool = False) -> None:
+    """Atomically update per-session wait cursors under flock so concurrent waiters never drop events."""
+    if not updates:
+        return
+    BRIDGE_ROOT.mkdir(parents=True, exist_ok=True)
+    os.chmod(BRIDGE_ROOT, 0o700)
+    with open(CURSORS_LOCK, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            cur = _load_wait_cursors()
+            now = time.time()
+            # Prune entries older than 6 hours
+            cur = {
+                k: v for k, v in cur.items()
+                if isinstance(v, dict) and (now - float(v.get("updated_at") or 0)) < 21600
+            }
+            for sid, info in updates.items():
+                if only_if_missing and sid in cur:
+                    continue
+                cur[sid] = {
+                    "ev_offset": int(info["ev_offset"]),
+                    "tr_offset": int(info["tr_offset"]),
+                    "updated_at": now,
+                }
+            tmp = CURSORS_FILE.with_suffix(f".json.tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, CURSORS_FILE)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def get_saved_cursor(session_id: str, cur_ev_size: int, cur_tr_size: int, max_age_sec: float = 3600.0) -> tuple[int, int] | None:
+    cur = _load_wait_cursors()
+    rec = cur.get(session_id)
+    if not isinstance(rec, dict):
+        return None
+    if (time.time() - float(rec.get("updated_at") or 0)) > max_age_sec:
+        return None
+    ev_off = int(rec.get("ev_offset") or 0)
+    tr_off = int(rec.get("tr_offset") or 0)
+    # Guard against file truncation/rotation
+    if ev_off > cur_ev_size or tr_off > cur_tr_size:
+        return None
+    return ev_off, tr_off
 
 
 def safe_session_id(session_id: str) -> str:
@@ -217,11 +278,15 @@ class ClaudeSession:
 
     @property
     def notify_sock_path(self) -> Path:
-        return NOTIFY_DIR / f"{safe_session_id(self.session_id)}.sock"
+        return NOTIFY_DIR / f"{safe_session_id(self.session_id)}.{os.getpid()}.sock"
 
     @property
     def bg_ref(self) -> str:
         return self.job_id or self.name
+
+    @property
+    def display_target(self) -> str:
+        return self.tmux_ref if self.backend == "tmux" else (self.name or self.bg_ref)
 
 
 def discover_bg_session(name_or_id: str | None) -> ClaudeSession:
@@ -351,13 +416,76 @@ def discover_tmux_session(target: str) -> ClaudeSession:
     )
 
 
+def _split_csv_arg(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    for part in raw.split(","):
+        item = part.strip()
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+def discover_wait_sessions(args: argparse.Namespace) -> list[tuple[str, ClaudeSession]]:
+    """Resolve 1 or more comma-separated `--name` or `--target` sessions, deduplicated by session_id."""
+    cli_name = getattr(args, "name", None)
+    cli_target = getattr(args, "target", None)
+    env_name = os.environ.get("CC_TALK_NAME")
+    env_target = os.environ.get("CC_TALK_TARGET")
+
+    raw_pairs: list[tuple[str, ClaudeSession]] = []
+    if cli_name:
+        items = _split_csv_arg(cli_name)
+        if not items:
+            raise RuntimeError("No valid session names specified.")
+        for item in items:
+            sess = discover_bg_session(item)
+            raw_pairs.append((item, sess))
+    elif cli_target:
+        items = _split_csv_arg(cli_target)
+        if not items:
+            raise RuntimeError("No valid tmux targets specified.")
+        for item in items:
+            sess = discover_tmux_session(item)
+            raw_pairs.append((item, sess))
+    elif env_name:
+        for item in _split_csv_arg(env_name):
+            sess = discover_bg_session(item)
+            raw_pairs.append((item, sess))
+    elif env_target:
+        for item in _split_csv_arg(env_target):
+            sess = discover_tmux_session(item)
+            raw_pairs.append((item, sess))
+    else:
+        sess = discover_session(args)
+        raw_pairs.append((sess.display_target, sess))
+
+    deduped: list[tuple[str, ClaudeSession]] = []
+    seen_sids: set[str] = set()
+    for label, sess in raw_pairs:
+        if sess.session_id in seen_sids:
+            continue
+        seen_sids.add(sess.session_id)
+        deduped.append((label, sess))
+    if not deduped:
+        raise RuntimeError("No live Claude Code sessions resolved for wait.")
+    return deduped
+
+
 def discover_session(args: argparse.Namespace) -> ClaudeSession:
-    name = getattr(args, "name", None) or os.environ.get("CC_TALK_NAME")
-    target = getattr(args, "target", None) or os.environ.get("CC_TALK_TARGET")
-    if name:
-        return discover_bg_session(name)
-    if target:
-        return discover_tmux_session(target)
+    cli_name = getattr(args, "name", None)
+    cli_target = getattr(args, "target", None)
+    if cli_name:
+        return discover_bg_session(cli_name)
+    if cli_target:
+        return discover_tmux_session(cli_target)
+    env_name = os.environ.get("CC_TALK_NAME")
+    env_target = os.environ.get("CC_TALK_TARGET")
+    if env_name:
+        return discover_bg_session(env_name)
+    if env_target:
+        return discover_tmux_session(env_target)
     # Auto-detect: prefer background session when tmux is unavailable
     if not shutil.which("tmux"):
         return discover_bg_session(None)
@@ -412,7 +540,7 @@ def parse_pane_ui(pane_text_ansi: str) -> dict[str, Any]:
             needs_input_hit = pat
             break
 
-    spinner_active = bool(re.search(r"^[✢✳✶✻✽·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏].*(…|\.\.\.|esc to interrupt)", tail_window, re.MULTILINE))
+    spinner_active = bool(re.search(r"^[✢✳✶✻✽·*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏].*(…|\.\.\.|esc to interrupt)", tail_window, re.MULTILINE))
 
     return {
         "prompt_found": prompt_idx is not None,
@@ -442,7 +570,13 @@ def extract_text_from_message(msg: dict[str, Any] | None) -> str:
 
 
 def is_real_user_prompt(event: dict[str, Any]) -> bool:
-    if event.get("type") != "user" or event.get("isSidechain") or event.get("isMeta"):
+    if (
+        event.get("type") != "user"
+        or event.get("isSidechain")
+        or event.get("isMeta")
+        or event.get("isCompactSummary")
+        or event.get("isVisibleInTranscriptOnly")
+    ):
         return False
     txt = extract_text_from_message(event.get("message"))
     if not txt:
@@ -593,14 +727,28 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def compute_session_busy(sess: ClaudeSession, pane: dict[str, Any], tr: dict[str, Any]) -> bool:
+    """Determine authoritative busy state using Claude's own bg_status + UI spinner + transcript."""
+    if pane["spinner_active"]:
+        return True
+    if sess.bg_status == "busy" or sess.agent_state == "working":
+        return True
+    if sess.bg_status == "idle" and sess.agent_state in ("", "idle", "done", "completed"):
+        # Claude explicitly marks status=idle once a turn finishes (even after idle auto-compact
+        # where transcript has no turn_duration); trust it unless spinner is visibly active.
+        return False
+    return bool(tr["turn_in_progress"])
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     sess = discover_session(args)
     pane = inspect_ui_state(sess)
     tr = inspect_transcript_state(sess.transcript_path)
+    is_busy = compute_session_busy(sess, pane, tr)
 
     if pane["needs_input_pattern"]:
         state = "needs_input"
-    elif tr["turn_in_progress"] or pane["spinner_active"]:
+    elif is_busy:
         state = "busy"
     elif pane["draft_text"]:
         state = "has_draft"
@@ -928,6 +1076,41 @@ def read_incremental_jsonl(path: Path, offset: int, partial: str) -> tuple[list[
     return objs, new_offset, new_partial
 
 
+def read_incremental_jsonl_with_offsets(path: Path, offset: int) -> tuple[list[tuple[dict[str, Any], int]], int]:
+    """Read complete newline-terminated JSONL records from byte `offset` with exact per-line end offsets."""
+    if not path.exists():
+        return [], offset
+    try:
+        cur_size = path.stat().st_size
+    except OSError:
+        return [], offset
+    if cur_size <= offset:
+        return [], offset
+    with open(path, "rb") as f:
+        f.seek(offset)
+        raw = f.read(cur_size - offset)
+    last_nl = raw.rfind(b"\n")
+    if last_nl < 0:
+        return [], offset
+    complete = raw[: last_nl + 1]
+    new_offset = offset + len(complete)
+    out: list[tuple[dict[str, Any], int]] = []
+    pos = 0
+    for line_bytes in complete.splitlines(keepends=True):
+        pos += len(line_bytes)
+        line_end = offset + pos
+        ln = line_bytes.decode("utf-8", errors="replace").strip()
+        if not ln:
+            continue
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            out.append((rec, line_end))
+    return out, new_offset
+
+
 def _compact_str(s: str, max_len: int = 42) -> str:
     s = re.sub(r"\s+", " ", s or "").strip()
     if len(s) <= max_len:
@@ -1207,8 +1390,9 @@ def format_and_print_reply(result: dict[str, Any], raw_json: bool) -> None:
     tools = result.get("tools_called") or []
     tool_events = result.get("tool_events") or []
     subagent_notes = result.get("subagent_notes") or []
+    target_part = f"target={result['target']} | " if result.get("target") else ""
     hdr = (
-        f"[cc_talk done | via={result.get('via')} | ack={result.get('ack_via')} | "
+        f"[cc_talk done | {target_part}via={result.get('via')} | ack={result.get('ack_via')} | "
         f"tag={result.get('tag')} | {result.get('elapsed_sec')}s | tools={len(tools)}"
     )
     if result.get("archive_path"):
@@ -1236,11 +1420,30 @@ def format_and_print_reply(result: dict[str, Any], raw_json: bool) -> None:
     print(result.get("reply", ""))
 
 
+def _cleanup_stale_notify_sockets() -> None:
+    """Opportunistically unlink `<sid>.<dead_pid>.sock` files left behind by SIGKILLed waiters."""
+    if not NOTIFY_DIR.exists():
+        return
+    for sp in NOTIFY_DIR.glob("*.*.sock"):
+        parts = sp.name.rsplit(".", 2)
+        if len(parts) != 3 or not parts[1].isdigit():
+            continue
+        pid = int(parts[1])
+        if pid == os.getpid():
+            continue
+        if not pid_is_alive(pid):
+            try:
+                sp.unlink()
+            except OSError:
+                pass
+
+
 def bind_notify_socket(sock_path: Path) -> socket.socket:
     BRIDGE_ROOT.mkdir(parents=True, exist_ok=True)
     NOTIFY_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(BRIDGE_ROOT, 0o700)
     os.chmod(NOTIFY_DIR, 0o700)
+    _cleanup_stale_notify_sockets()
     if sock_path.exists():
         try:
             sock_path.unlink()
@@ -1291,7 +1494,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         }, ensure_ascii=False, indent=2), file=sys.stderr)
         return 4
 
-    if (tr["turn_in_progress"] or pane["spinner_active"]) and not args.force:
+    if compute_session_busy(sess, pane, tr) and not args.force:
         print(json.dumps({
             "error": "busy",
             "detail": "Claude is currently executing a turn. Wait or pass --force.",
@@ -1341,6 +1544,12 @@ def cmd_send(args: argparse.Namespace) -> int:
     if args.wait:
         notify_sock = bind_notify_socket(sess.notify_sock_path)
 
+    target_label = (
+        (getattr(args, "target", None) or sess.tmux_ref)
+        if sess.backend == "tmux"
+        else (sess.name or sess.bg_ref)
+    )
+
     try:
         initial_acked = False
         initial_ack_via: str | None = None
@@ -1356,11 +1565,15 @@ def cmd_send(args: argparse.Namespace) -> int:
                 clear_draft=args.clear_draft,
             )
 
+        # Always anchor cursor at pre-send offsets so a subsequent `cc-talk wait` (after no-wait,
+        # timeout, needs_input, or interruption) catches the turn even if Claude finishes in the gap.
+        update_wait_cursors({sess.session_id: {"ev_offset": ev_start_offset, "tr_offset": tr_start_offset}})
+
         if not args.wait:
             print(json.dumps({
                 "status": "sent",
                 "backend": sess.backend,
-                "target": sess.tmux_ref if sess.backend == "tmux" else sess.bg_ref,
+                "target": target_label,
                 "tag": tag,
                 "acked": initial_acked if sess.backend == "bg" else None,
                 "ack_via": initial_ack_via,
@@ -1374,6 +1587,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
         assert notify_sock is not None
         return wait_for_reply(
+            target=target_label,
             sess=sess,
             notify_sock=notify_sock,
             tr_start_offset=tr_start_offset,
@@ -1397,6 +1611,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 def wait_for_reply(
     *,
+    target: str,
     sess: ClaudeSession,
     notify_sock: socket.socket,
     tr_start_offset: int,
@@ -1415,7 +1630,6 @@ def wait_for_reply(
     retried_enter = False
 
     ev_offset = ev_start_offset
-    ev_partial = ""
 
     tr_offset = tr_start_offset
     tr_partial = ""
@@ -1430,6 +1644,7 @@ def wait_for_reply(
         if elapsed > timeout:
             result = {
                 "status": "timeout",
+                "target": target,
                 "tag": tag,
                 "acked": acked,
                 "ack_via": ack_via,
@@ -1452,9 +1667,12 @@ def wait_for_reply(
                 except OSError:
                     break
 
-        # 1. Primary path: process any new hook events
-        ev_objs, ev_offset, ev_partial = read_incremental_jsonl(sess.event_log_path, ev_offset, ev_partial)
-        for rec in ev_objs:
+        # 1. Primary path: process any new hook events (byte-exact offsets; Stop supersedes earlier needs_input)
+        ev_items, ev_eof = read_incremental_jsonl_with_offsets(sess.event_log_path, ev_offset)
+        pending_ni_kind: str | None = None
+        pending_ni_payload: dict[str, Any] = {}
+        pending_ni_end = ev_offset
+        for rec, line_end in ev_items:
             ev_name = rec.get("event")
             payload = rec.get("payload") or {}
             if ev_name == "UserPromptSubmit":
@@ -1462,33 +1680,20 @@ def wait_for_reply(
                 if f"[{tag}]" in prompt_text:
                     acked = True
                     ack_via = "hook"
+                    pending_ni_kind = None
+                    pending_ni_payload = {}
+                    pending_ni_end = line_end
             elif ev_name == "PermissionRequest" and acked:
-                result = {
-                    "status": "needs_input",
-                    "via": "hook",
-                    "event": "PermissionRequest",
-                    "tag": tag,
-                    "tool_name": payload.get("tool_name"),
-                    "tool_input": payload.get("tool_input"),
-                    "elapsed_sec": round(time.monotonic() - t0, 1),
-                }
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-                return 4
+                pending_ni_kind = "PermissionRequest"
+                pending_ni_payload = payload
+                pending_ni_end = line_end
             elif ev_name == "Notification" and acked:
                 ntype = str(payload.get("notification_type") or "")
                 if ntype in ("permission_prompt", "elicitation_dialog"):
-                    result = {
-                        "status": "needs_input",
-                        "via": "hook",
-                        "event": "Notification",
-                        "notification_type": ntype,
-                        "tag": tag,
-                        "title": payload.get("title"),
-                        "message": payload.get("message"),
-                        "elapsed_sec": round(time.monotonic() - t0, 1),
-                    }
-                    print(json.dumps(result, ensure_ascii=False, indent=2))
-                    return 4
+                    if pending_ni_kind != "PermissionRequest" or ntype == "elicitation_dialog":
+                        pending_ni_kind = "Notification"
+                        pending_ni_payload = payload
+                    pending_ni_end = line_end
             elif ev_name == "Stop":
                 # Give transcript a brief moment (<=100ms) to flush if needed, then enrich
                 time.sleep(0.08)
@@ -1518,6 +1723,7 @@ def wait_for_reply(
                 )
                 result = {
                     "status": "done",
+                    "target": target,
                     "via": "hook",
                     "ack_via": ack_via,
                     "tag": tag,
@@ -1531,8 +1737,41 @@ def wait_for_reply(
                     "last_assistant_message": hook_reply,
                     "reply": reply_text,
                 }
+                update_wait_cursors({sess.session_id: {"ev_offset": line_end, "tr_offset": summary["end_offset"]}})
                 format_and_print_reply(result, raw_json)
                 return 0
+
+        ev_offset = ev_eof
+        if pending_ni_kind == "PermissionRequest":
+            result = {
+                "status": "needs_input",
+                "target": target,
+                "via": "hook",
+                "event": "PermissionRequest",
+                "tag": tag,
+                "tool_name": pending_ni_payload.get("tool_name"),
+                "tool_input": pending_ni_payload.get("tool_input"),
+                "elapsed_sec": round(time.monotonic() - t0, 1),
+            }
+            update_wait_cursors({sess.session_id: {"ev_offset": pending_ni_end, "tr_offset": tr_start_offset}})
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 4
+        if pending_ni_kind == "Notification":
+            ntype = str(pending_ni_payload.get("notification_type") or "")
+            result = {
+                "status": "needs_input",
+                "target": target,
+                "via": "hook",
+                "event": "Notification",
+                "notification_type": ntype,
+                "tag": tag,
+                "title": pending_ni_payload.get("title"),
+                "message": pending_ni_payload.get("message"),
+                "elapsed_sec": round(time.monotonic() - t0, 1),
+            }
+            update_wait_cursors({sess.session_id: {"ev_offset": pending_ni_end, "tr_offset": tr_start_offset}})
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 4
 
         # 2. Fallback path: transcript JSONL (handles live sessions that haven't reloaded hooks yet)
         now = time.monotonic()
@@ -1574,6 +1813,7 @@ def wait_for_reply(
                     reply_text = "\n\n".join(texts_src).strip() if full_reply else pick_compact_reply(texts_src, "")
                     result = {
                         "status": "done",
+                        "target": target,
                         "via": "transcript_fallback",
                         "ack_via": ack_via,
                         "tag": tag,
@@ -1586,6 +1826,8 @@ def wait_for_reply(
                         "subagent_notes": summary["subagent_notes"],
                         "reply": reply_text,
                     }
+                    cur_ev = sess.event_log_path.stat().st_size if sess.event_log_path.exists() else ev_offset
+                    update_wait_cursors({sess.session_id: {"ev_offset": cur_ev, "tr_offset": summary["end_offset"]}})
                     format_and_print_reply(result, raw_json)
                     return 0
 
@@ -1617,6 +1859,7 @@ def wait_for_reply(
             if pane["needs_input_pattern"]:
                 result = {
                     "status": "needs_input",
+                    "target": target,
                     "via": "pane_fallback" if sess.backend == "tmux" else "logs_fallback",
                     "tag": tag,
                     "pattern": pane["needs_input_pattern"],
@@ -1629,158 +1872,350 @@ def wait_for_reply(
                 return 4
 
 
-def cmd_wait(args: argparse.Namespace) -> int:
-    """Wait passively for the next Stop (or needs_input) event without sending a prompt."""
-    sess = discover_session(args)
-    ev_start_offset = sess.event_log_path.stat().st_size if sess.event_log_path.exists() else 0
-    tr_start_offset = sess.transcript_path.stat().st_size
-    notify_sock = bind_notify_socket(sess.notify_sock_path)
-    t0 = time.monotonic()
-    ev_offset = ev_start_offset
-    ev_partial = ""
-    tr_offset = tr_start_offset
-    tr_partial = ""
-    tr_texts: list[str] = []
-    tr_tools: list[str] = []
-    last_fallback_check = 0.0
+def _build_wait_stop_result(
+    *,
+    target: str,
+    sess: ClaudeSession,
+    tr_start_offset: int,
+    t0: float,
+    via: str,
+    hook_reply: str,
+    full_reply: bool,
+    tr_texts: list[str],
+    tr_tools: list[str],
+    fallback_duration_ms: int | None = None,
+) -> tuple[dict[str, Any], int]:
+    summary = collect_transcript_turn_summary(sess.transcript_path, tr_start_offset, None)
+    safe_t = re.sub(r"[^A-Za-z0-9_-]+", "_", target)
+    wait_tag = f"wait-{safe_t}-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
+    texts_src = summary["texts"] or ([hook_reply] if hook_reply else tr_texts)
+    dur_ms = summary["duration_ms"] if summary["duration_ms"] is not None else fallback_duration_ms
+    archive_path = write_turn_archive(
+        wait_tag,
+        transcript_path=sess.transcript_path,
+        start_offset=tr_start_offset,
+        end_offset=summary["end_offset"],
+        texts=texts_src,
+        tool_events=summary["tool_events"],
+        subagent_notes=summary["subagent_notes"],
+        duration_ms=dur_ms,
+    )
+    tr_reply = "\n\n".join(texts_src).strip()
+    if via == "hook":
+        reply_text = (
+            (tr_reply if len(tr_reply) >= len(hook_reply) else hook_reply)
+            if full_reply
+            else pick_compact_reply(summary["texts"], hook_reply)
+        )
+    else:
+        reply_text = tr_reply if full_reply else pick_compact_reply(texts_src, "")
+    result = {
+        "status": "done",
+        "target": target,
+        "session_id": sess.session_id,
+        "name": sess.name,
+        "via": via,
+        "ack_via": "wait",
+        "tag": wait_tag,
+        "archive_path": archive_path,
+        "duration_ms": dur_ms,
+        "elapsed_sec": round(time.monotonic() - t0, 1),
+        "tools_called": summary["tools"] or tr_tools,
+        "tool_events": summary["tool_events"],
+        "subagent_notes": summary["subagent_notes"],
+        "last_assistant_message": hook_reply,
+        "reply": reply_text,
+    }
+    return result, int(summary["end_offset"])
 
+
+def _consume_hook_events_for_wait(
+    st: dict[str, Any],
+    *,
+    t0: float,
+    full_reply: bool,
+) -> tuple[int, dict[str, Any], dict[str, Any]] | None:
+    """Read unread hook events for one watched session and resolve at most one actionable event.
+
+    Rules:
+      - `Stop` supersedes any earlier `PermissionRequest` / `Notification` in the same unread batch
+        (meaning those prompts were already resolved for the turn to complete).
+      - `UserPromptSubmit` clears any earlier stale `needs_input` candidate.
+      - Companion `PermissionRequest` + `Notification(permission_prompt)` coalesce into one
+        `needs_input` alert (preferring the richer `PermissionRequest` payload) with `ev_offset`
+        advancing past the whole cluster, while `tr_offset` stays at `tr_start_offset` so the
+        turn archive remains complete once the prompt is approved.
+      - `ev_offset` advances strictly to the emitted event's byte end offset so events from
+        subsequent turns are never swallowed.
+    """
+    sess: ClaudeSession = st["sess"]
+    ev_items, ev_eof = read_incremental_jsonl_with_offsets(sess.event_log_path, st["ev_offset"])
+    if not ev_items:
+        return None
+
+    pending_ni_kind: str | None = None
+    pending_ni_payload: dict[str, Any] = {}
+    pending_ni_end = st["ev_offset"]
+
+    for rec, line_end in ev_items:
+        ev_name = rec.get("event")
+        payload = rec.get("payload") or {}
+        if ev_name == "UserPromptSubmit":
+            pending_ni_kind = None
+            pending_ni_payload = {}
+            pending_ni_end = line_end
+        elif ev_name == "PermissionRequest":
+            pending_ni_kind = "PermissionRequest"
+            pending_ni_payload = payload
+            pending_ni_end = line_end
+        elif ev_name == "Notification":
+            ntype = str(payload.get("notification_type") or "")
+            if ntype in ("permission_prompt", "elicitation_dialog"):
+                if pending_ni_kind != "PermissionRequest" or ntype == "elicitation_dialog":
+                    pending_ni_kind = "Notification"
+                    pending_ni_payload = payload
+                pending_ni_end = line_end
+        elif ev_name == "Stop":
+            time.sleep(0.08)
+            hook_reply = str(payload.get("last_assistant_message") or "").strip()
+            res, end_tr = _build_wait_stop_result(
+                target=st["target"],
+                sess=sess,
+                tr_start_offset=st["tr_start_offset"],
+                t0=t0,
+                via="hook",
+                hook_reply=hook_reply,
+                full_reply=full_reply,
+                tr_texts=st["tr_texts"],
+                tr_tools=st["tr_tools"],
+            )
+            st["ev_offset"] = line_end
+            st["emitted"] = True
+            return (0, res, {sess.session_id: {"ev_offset": line_end, "tr_offset": end_tr}})
+
+    st["ev_offset"] = ev_eof
+    if pending_ni_kind == "PermissionRequest":
+        res = {
+            "status": "needs_input",
+            "target": st["target"],
+            "session_id": sess.session_id,
+            "name": sess.name,
+            "via": "hook",
+            "event": "PermissionRequest",
+            "tool_name": pending_ni_payload.get("tool_name"),
+            "tool_input": pending_ni_payload.get("tool_input"),
+            "elapsed_sec": round(time.monotonic() - t0, 1),
+        }
+        st["ev_offset"] = pending_ni_end
+        st["emitted"] = True
+        return (4, res, {sess.session_id: {"ev_offset": pending_ni_end, "tr_offset": st["tr_start_offset"]}})
+    if pending_ni_kind == "Notification":
+        ntype = str(pending_ni_payload.get("notification_type") or "")
+        res = {
+            "status": "needs_input",
+            "target": st["target"],
+            "session_id": sess.session_id,
+            "name": sess.name,
+            "via": "hook",
+            "event": "Notification",
+            "notification_type": ntype,
+            "title": pending_ni_payload.get("title"),
+            "message": pending_ni_payload.get("message"),
+            "elapsed_sec": round(time.monotonic() - t0, 1),
+        }
+        st["ev_offset"] = pending_ni_end
+        st["emitted"] = True
+        return (4, res, {sess.session_id: {"ev_offset": pending_ni_end, "tr_offset": st["tr_start_offset"]}})
+    return None
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Wait passively for Stop (or needs_input) across 1 or more comma-separated targets/names.
+
+    Multi-session queue semantics:
+      - Monitors all watched sessions in one `select()` loop via per-PID notify sockets.
+      - Works with both `--target s1:0.0,s2:0.0` (tmux) and `--name a,b` (background sessions).
+      - When ANY session completes, drains for `--drain-ms` (default 500ms for multi-target,
+        0ms for single-target) to bundle near-simultaneous completions in arrival order.
+      - Persists per-session cursors in /tmp/cc-bridge/wait_cursors.json: emitted sessions
+        advance to post-Stop offset while un-emitted sessions stay at their watch-start offset,
+        so a session finishing milliseconds after `wait` exits is popped immediately on the next
+        `wait` call without losing its event.
+    """
+    fresh = bool(getattr(args, "fresh", False))
+    states: list[dict[str, Any]] = []
+    init_cursors: dict[str, dict[str, Any]] = {}
     try:
+        pairs = discover_wait_sessions(args)
+        for label, sess in pairs:
+            cur_ev_size = sess.event_log_path.stat().st_size if sess.event_log_path.exists() else 0
+            cur_tr_size = sess.transcript_path.stat().st_size
+            saved = None if fresh else get_saved_cursor(sess.session_id, cur_ev_size, cur_tr_size)
+            if saved is not None:
+                ev_start, tr_start = saved
+            else:
+                ev_start, tr_start = cur_ev_size, cur_tr_size
+                init_cursors[sess.session_id] = {"ev_offset": ev_start, "tr_offset": tr_start}
+            sock = bind_notify_socket(sess.notify_sock_path)
+            states.append({
+                "target": label,
+                "sess": sess,
+                "sock": sock,
+                "ev_offset": ev_start,
+                "tr_start_offset": tr_start,
+                "tr_offset": tr_start,
+                "tr_partial": "",
+                "tr_texts": [],
+                "tr_tools": [],
+                "emitted": False,
+            })
+
+        multi = len(states) > 1
+        drain_sec = (max(0, int(args.drain_ms)) / 1000.0) if multi else 0.0
+
+        if init_cursors:
+            update_wait_cursors(init_cursors, only_if_missing=(not fresh))
+
+        t0 = time.monotonic()
+        last_fallback_check = 0.0
+        queue: list[tuple[int, dict[str, Any], dict[str, Any]]] = []  # (exit_code, result, state_cursor_update)
+        first_ready_ts: float | None = None
+
         while True:
-            elapsed = time.monotonic() - t0
+            # 1. Check all non-emitted sessions' hook event logs first (catches unread queued events immediately!)
+            for st in states:
+                if st["emitted"]:
+                    continue
+                item = _consume_hook_events_for_wait(st, t0=t0, full_reply=args.full)
+                if item is not None:
+                    queue.append(item)
+                    if first_ready_ts is None:
+                        first_ready_ts = time.monotonic()
+
+            # 2. Fallback transcript check every 2s (or immediately on first pass for unread turns)
+            now = time.monotonic()
+            if last_fallback_check == 0.0 or (now - last_fallback_check) >= 2.0:
+                last_fallback_check = now
+                for st in states:
+                    if st["emitted"]:
+                        continue
+                    sess = st["sess"]
+                    tr_objs, st["tr_offset"], st["tr_partial"] = read_incremental_jsonl(
+                        sess.transcript_path, st["tr_offset"], st["tr_partial"]
+                    )
+                    for d in tr_objs:
+                        if d.get("isSidechain"):
+                            continue
+                        if d.get("type") == "assistant":
+                            msg = d.get("message") or {}
+                            txt = extract_text_from_message(msg)
+                            if txt:
+                                st["tr_texts"].append(txt)
+                            for c in (msg.get("content") or []) if isinstance(msg.get("content"), list) else []:
+                                if isinstance(c, dict) and c.get("type") == "tool_use":
+                                    st["tr_tools"].append(summarize_tool_use(c))
+                        elif d.get("type") == "system" and d.get("subtype") == "turn_duration":
+                            # If hooks are active, briefly re-check event log so a slightly delayed
+                            # Stop hook is consumed here instead of firing as a duplicate next time.
+                            if sess.event_log_path.exists():
+                                time.sleep(0.08)
+                                hook_item = _consume_hook_events_for_wait(st, t0=t0, full_reply=args.full)
+                                if hook_item is not None:
+                                    queue.append(hook_item)
+                                    if first_ready_ts is None:
+                                        first_ready_ts = time.monotonic()
+                                    break
+                            res, end_tr = _build_wait_stop_result(
+                                target=st["target"],
+                                sess=sess,
+                                tr_start_offset=st["tr_start_offset"],
+                                t0=t0,
+                                via="transcript_fallback",
+                                hook_reply="",
+                                full_reply=args.full,
+                                tr_texts=st["tr_texts"],
+                                tr_tools=st["tr_tools"],
+                                fallback_duration_ms=d.get("durationMs"),
+                            )
+                            st["emitted"] = True
+                            cur_ev = sess.event_log_path.stat().st_size if sess.event_log_path.exists() else st["ev_offset"]
+                            queue.append((0, res, {sess.session_id: {"ev_offset": cur_ev, "tr_offset": end_tr}}))
+                            if first_ready_ts is None:
+                                first_ready_ts = time.monotonic()
+                            break
+
+            # 3. Emit queued results once drain window expires, all targets are ready, or overall timeout hits
+            now = time.monotonic()
+            if queue:
+                all_ready = all(st["emitted"] for st in states)
+                drain_done = drain_sec <= 0.0 or (now - (first_ready_ts or 0.0)) >= drain_sec
+                timed_out = (now - t0) >= args.timeout
+                if all_ready or drain_done or timed_out:
+                    cursor_updates: dict[str, dict[str, Any]] = {}
+                    for _, _, upd in queue:
+                        cursor_updates.update(upd)
+                    update_wait_cursors(cursor_updates)
+
+                    still_watching = [st["target"] for st in states if not st["emitted"]]
+                    if args.raw_json:
+                        if multi:
+                            print(json.dumps({
+                                "status": "multi_ready",
+                                "count": len(queue),
+                                "still_watching": still_watching,
+                                "items": [r for _, r, _ in queue],
+                            }, ensure_ascii=False, indent=2))
+                        else:
+                            print(json.dumps(queue[0][1], ensure_ascii=False, indent=2))
+                    else:
+                        if multi:
+                            print(
+                                f"[cc_talk multi-wait | ready={len(queue)}/{len(states)} | "
+                                f"done={','.join(r['target'] for _, r, _ in queue)} | "
+                                f"still_watching={','.join(still_watching) or 'none'}]"
+                            )
+                        for idx, (rc, res, _) in enumerate(queue):
+                            if multi:
+                                if idx > 0:
+                                    print("\n" + "=" * 72)
+                                print(f"=== [{idx + 1}/{len(queue)}] target={res['target']} ({res.get('name', '')}) ===")
+                            if res.get("status") == "needs_input":
+                                print(json.dumps(res, ensure_ascii=False, indent=2))
+                            else:
+                                format_and_print_reply(res, raw_json=False)
+                    return 4 if any(rc == 4 for rc, _, _ in queue) else 0
+
+            # 4. Timeout check (only reached when queue is empty)
+            elapsed = now - t0
             if elapsed > args.timeout:
                 print(json.dumps({
                     "status": "timeout",
+                    "targets": [st["target"] for st in states],
                     "elapsed_sec": round(elapsed, 1),
-                    "tools_called": tr_tools,
-                    "partial_reply": "\n\n".join(tr_texts).strip(),
                 }, ensure_ascii=False, indent=2))
                 return 124
 
-            select_timeout = min(2.0, max(0.05, args.timeout - elapsed))
-            readable, _, _ = select.select([notify_sock], [], [], select_timeout)
-            if readable:
+            # 5. Block on all active notify sockets until event or next tick
+            active_socks = [st["sock"] for st in states if not st["emitted"]]
+            if first_ready_ts is not None:
+                rem_drain = max(0.01, drain_sec - (time.monotonic() - first_ready_ts))
+                select_timeout = min(rem_drain, max(0.01, args.timeout - elapsed))
+            else:
+                select_timeout = min(2.0, max(0.05, args.timeout - elapsed))
+            readable, _, _ = select.select(active_socks, [], [], select_timeout)
+            for sock in readable:
                 while True:
                     try:
-                        notify_sock.recv(1024)
+                        sock.recv(1024)
                     except OSError:
                         break
-
-            ev_objs, ev_offset, ev_partial = read_incremental_jsonl(sess.event_log_path, ev_offset, ev_partial)
-            for rec in ev_objs:
-                ev_name = rec.get("event")
-                payload = rec.get("payload") or {}
-                if ev_name == "PermissionRequest":
-                    print(json.dumps({
-                        "status": "needs_input",
-                        "via": "hook",
-                        "event": "PermissionRequest",
-                        "tool_name": payload.get("tool_name"),
-                        "tool_input": payload.get("tool_input"),
-                        "elapsed_sec": round(time.monotonic() - t0, 1),
-                    }, ensure_ascii=False, indent=2))
-                    return 4
-                elif ev_name == "Notification":
-                    ntype = str(payload.get("notification_type") or "")
-                    if ntype in ("permission_prompt", "elicitation_dialog"):
-                        print(json.dumps({
-                            "status": "needs_input",
-                            "via": "hook",
-                            "event": "Notification",
-                            "notification_type": ntype,
-                            "title": payload.get("title"),
-                            "message": payload.get("message"),
-                            "elapsed_sec": round(time.monotonic() - t0, 1),
-                        }, ensure_ascii=False, indent=2))
-                        return 4
-                elif ev_name == "Stop":
-                    time.sleep(0.08)
-                    summary = collect_transcript_turn_summary(sess.transcript_path, tr_start_offset, None)
-                    hook_reply = str(payload.get("last_assistant_message") or "").strip()
-                    wait_tag = f"wait-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
-                    archive_path = write_turn_archive(
-                        wait_tag,
-                        transcript_path=sess.transcript_path,
-                        start_offset=tr_start_offset,
-                        end_offset=summary["end_offset"],
-                        texts=summary["texts"] or ([hook_reply] if hook_reply else []),
-                        tool_events=summary["tool_events"],
-                        subagent_notes=summary["subagent_notes"],
-                        duration_ms=summary["duration_ms"],
-                    )
-                    tr_reply = "\n\n".join(summary["texts"]).strip()
-                    reply_text = (
-                        (tr_reply if len(tr_reply) >= len(hook_reply) else hook_reply)
-                        if args.full
-                        else pick_compact_reply(summary["texts"], hook_reply)
-                    )
-                    result = {
-                        "status": "done",
-                        "via": "hook",
-                        "ack_via": "wait",
-                        "tag": wait_tag,
-                        "archive_path": archive_path,
-                        "duration_ms": summary["duration_ms"],
-                        "elapsed_sec": round(time.monotonic() - t0, 1),
-                        "tools_called": summary["tools"],
-                        "tool_events": summary["tool_events"],
-                        "subagent_notes": summary["subagent_notes"],
-                        "last_assistant_message": hook_reply,
-                        "reply": reply_text,
-                    }
-                    format_and_print_reply(result, args.raw_json)
-                    return 0
-
-            now = time.monotonic()
-            if (now - last_fallback_check) >= 2.0:
-                last_fallback_check = now
-                tr_objs, tr_offset, tr_partial = read_incremental_jsonl(sess.transcript_path, tr_offset, tr_partial)
-                for d in tr_objs:
-                    if d.get("isSidechain"):
-                        continue
-                    if d.get("type") == "assistant":
-                        msg = d.get("message") or {}
-                        txt = extract_text_from_message(msg)
-                        if txt:
-                            tr_texts.append(txt)
-                        for c in (msg.get("content") or []) if isinstance(msg.get("content"), list) else []:
-                            if isinstance(c, dict) and c.get("type") == "tool_use":
-                                tr_tools.append(summarize_tool_use(c))
-                    elif d.get("type") == "system" and d.get("subtype") == "turn_duration":
-                        summary = collect_transcript_turn_summary(sess.transcript_path, tr_start_offset, None)
-                        wait_tag = f"wait-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
-                        archive_path = write_turn_archive(
-                            wait_tag,
-                            transcript_path=sess.transcript_path,
-                            start_offset=tr_start_offset,
-                            end_offset=summary["end_offset"],
-                            texts=summary["texts"] or tr_texts,
-                            tool_events=summary["tool_events"],
-                            subagent_notes=summary["subagent_notes"],
-                            duration_ms=d.get("durationMs"),
-                        )
-                        texts_src = summary["texts"] or tr_texts
-                        reply_text = "\n\n".join(texts_src).strip() if args.full else pick_compact_reply(texts_src, "")
-                        result = {
-                            "status": "done",
-                            "via": "transcript_fallback",
-                            "ack_via": "wait",
-                            "tag": wait_tag,
-                            "archive_path": archive_path,
-                            "duration_ms": d.get("durationMs"),
-                            "elapsed_sec": round(time.monotonic() - t0, 1),
-                            "tools_called": summary["tools"] or tr_tools,
-                            "tool_events": summary["tool_events"],
-                            "subagent_notes": summary["subagent_notes"],
-                            "reply": reply_text,
-                        }
-                        format_and_print_reply(result, args.raw_json)
-                        return 0
     finally:
-        notify_sock.close()
-        try:
-            sess.notify_sock_path.unlink()
-        except OSError:
-            pass
+        for st in states:
+            st["sock"].close()
+            try:
+                st["sess"].notify_sock_path.unlink()
+            except OSError:
+                pass
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
@@ -1907,9 +2342,11 @@ def main() -> int:
     p_send.add_argument("--bridge-dir", default=str(MSGS_DIR), help="Directory for pointer message files")
     p_send.set_defaults(func=cmd_send)
 
-    p_wait = sub.add_parser("wait", help="Wait passively for the next Stop/needs_input event (e.g. after async subagent)")
+    p_wait = sub.add_parser("wait", help="Wait passively for Stop/needs_input across 1 or comma-separated targets/names")
     _add_target_args(p_wait, suppress_defaults=True)
     p_wait.add_argument("--timeout", type=int, default=1800, help="Max wait seconds (default: 1800)")
+    p_wait.add_argument("--drain-ms", type=int, default=500, help="Grace window (ms) to queue near-simultaneous multi-session completions (default: 500)")
+    p_wait.add_argument("--fresh", action="store_true", help="Ignore saved unread cursor offsets and wait only for new events")
     p_wait.add_argument("--raw-json", action="store_true", help="Emit JSON output")
     p_wait.add_argument("--full", action="store_true", help="Print all intermediate assistant blocks instead of final reply only")
     p_wait.set_defaults(func=cmd_wait)
